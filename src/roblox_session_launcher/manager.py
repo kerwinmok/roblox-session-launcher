@@ -122,10 +122,22 @@ class SessionManager:
             if proc.pid not in managed
         ]
 
-    def refresh(self) -> list[SessionState]:
-        """Reconcile tracked PIDs against live OS processes."""
+    def needs_process_scan(self) -> bool:
+        """Return True only when a slot is actively waiting for a new Roblox PID."""
+        for state in self._sessions.values():
+            if state.status == SlotStatus.STARTING:
+                return True
+            if (
+                state.slot.kind == SlotKind.CHROME
+                and state.status == SlotStatus.RUNNING
+                and state.roblox_pid is None
+            ):
+                return True
+        return False
+
+    def refresh(self, force_scan: bool = False) -> list[SessionState]:
+        """Reconcile tracked PIDs against live OS processes without wasted scans."""
         slots = self._sync_slots()
-        live = self.backend.list_roblox_processes()
 
         for state in self._sessions.values():
             if state.status not in (SlotStatus.STARTING, SlotStatus.RUNNING):
@@ -143,7 +155,7 @@ class SessionManager:
                     state.slot.kind == SlotKind.STORE
                     and state.status == SlotStatus.STARTING
                     and state.started_at is not None
-                    and (time.time() - state.started_at) < 10.0
+                    and (time.time() - state.started_at) < 20.0
                 ):
                     continue
                 state.status = SlotStatus.STOPPED
@@ -153,22 +165,28 @@ class SessionManager:
                 if state.slot.id in self._pending_chrome_slots:
                     self._pending_chrome_slots.remove(state.slot.id)
 
-        managed = self._managed_pids()
-        new_procs = [
-            proc
-            for proc in live
-            if proc.pid not in managed and proc.pid not in self._seen_pids
-        ]
-        for proc in new_procs:
-            attached = False
-            if proc.kind_hint == "store":
-                attached = self._attach_pending(self._pending_store_slots, proc)
-            elif proc.kind_hint == "desktop":
-                attached = self._attach_pending(self._pending_chrome_slots, proc)
-                if not attached:
-                    attached = self._attach_open_chrome_slot(proc)
-            if attached:
-                self._seen_pids.add(proc.pid)
+        if force_scan or self.needs_process_scan():
+            live = self.backend.list_roblox_processes()
+            live_pid_set = {proc.pid for proc in live}
+            # Prune dead PIDs so Windows PID reuse never hides a new Roblox window.
+            self._seen_pids.intersection_update(live_pid_set)
+
+            managed = self._managed_pids()
+            new_procs = [
+                proc
+                for proc in live
+                if proc.pid not in managed and proc.pid not in self._seen_pids
+            ]
+            for proc in new_procs:
+                attached = False
+                if proc.kind_hint == "store":
+                    attached = self._attach_pending(self._pending_store_slots, proc)
+                elif proc.kind_hint == "desktop":
+                    attached = self._attach_pending(self._pending_chrome_slots, proc)
+                    if not attached:
+                        attached = self._attach_open_chrome_slot(proc)
+                if attached:
+                    self._seen_pids.add(proc.pid)
 
         return [self._sessions[slot.id] for slot in slots]
 
@@ -318,6 +336,24 @@ class SessionManager:
             raise
 
         return state
+
+    def start_both(
+        self,
+        slot_ids: tuple[str, ...] = ("slot-a", "slot-b"),
+    ) -> tuple[list[SessionState], list[tuple[str, LauncherError]]]:
+        """Start the requested slots, skipping any that are already running."""
+        self.refresh()
+        started: list[SessionState] = []
+        errors: list[tuple[str, LauncherError]] = []
+        for slot_id in slot_ids:
+            state = self._sessions.get(slot_id)
+            if state is not None and state.status in (SlotStatus.STARTING, SlotStatus.RUNNING):
+                continue
+            try:
+                started.append(self.start_slot(slot_id))
+            except LauncherError as exc:
+                errors.append((slot_id, exc))
+        return started, errors
 
     def stop_slot(self, slot_id: str, include_browser: bool = True) -> SessionState:
         """Stop all tracked processes for one slot."""
