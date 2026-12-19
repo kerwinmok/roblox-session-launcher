@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 
 from .errors import ConfigError, SlotExistsError, SlotNotFoundError
@@ -60,12 +61,26 @@ class SlotStore:
         self.data_dir = (
             Path(data_dir).expanduser() if data_dir else self.config_path.parent
         )
+        self._cached_stat: tuple[int, int] | None = None
+        self._cached_slots: list[SlotConfig] | None = None
 
     def load(self) -> list[SlotConfig]:
-        if not self.config_path.exists():
+        try:
+            st = self.config_path.stat()
+        except FileNotFoundError:
             slots = default_slots()
             self.save(slots)
-            return slots
+            return [replace(slot) for slot in slots]
+        except OSError as exc:
+            raise ConfigError(
+                f"failed to read config at {self.config_path}: {exc}",
+                hint="fix file permissions or delete the file to recreate defaults",
+            ) from exc
+
+        stat_key = (st.st_mtime_ns, st.st_size)
+        if self._cached_stat == stat_key and self._cached_slots is not None:
+            return [replace(slot) for slot in self._cached_slots]
+
         try:
             payload = json.loads(self.config_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
@@ -89,6 +104,9 @@ class SlotStore:
                 raise ConfigError(f"duplicate slot id {slot.id!r} in {self.config_path}")
             seen.add(slot.id)
             slots.append(slot)
+
+        self._cached_stat = stat_key
+        self._cached_slots = [replace(slot) for slot in slots]
         return slots
 
     def save(self, slots: list[SlotConfig]) -> None:
@@ -105,6 +123,9 @@ class SlotStore:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write(serialized)
             os.replace(tmp_name, self.config_path)
+            st = self.config_path.stat()
+            self._cached_stat = (st.st_mtime_ns, st.st_size)
+            self._cached_slots = [replace(slot) for slot in slots]
         except OSError as exc:
             try:
                 os.unlink(tmp_name)

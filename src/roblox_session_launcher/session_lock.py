@@ -94,19 +94,22 @@ class SessionLock:
         return self._api
 
     def acquire(self) -> LockStatus:
-        """Attempt to create and hold all session lock mutexes."""
+        """Attempt to create and hold all session lock mutexes atomically."""
         api = self._get_api()
         blocked: list[str] = []
         messages: list[str] = []
+        newly_acquired: list[tuple[str, int, bool]] = []
 
         for name in self._names:
             if name in self._handles:
                 continue
             handle, last_error = api.create_mutex(name, True)
             if handle is not None:
+                is_owner = last_error != ERROR_ALREADY_EXISTS
                 self._handles[name] = handle
-                if last_error != ERROR_ALREADY_EXISTS:
+                if is_owner:
                     self._owned.add(name)
+                newly_acquired.append((name, handle, is_owner))
                 continue
 
             if last_error == ERROR_INVALID_HANDLE:
@@ -122,6 +125,20 @@ class SessionLock:
             else:
                 blocked.append(name)
                 messages.append(f"CreateMutexW({name}) failed with windows error {last_error}")
+
+        if blocked and newly_acquired:
+            for name, handle, is_owner in newly_acquired:
+                self._handles.pop(name, None)
+                self._owned.discard(name)
+                if is_owner:
+                    try:
+                        api.release_mutex(handle)
+                    except Exception:
+                        pass
+                try:
+                    api.close_handle(handle)
+                except Exception:
+                    pass
 
         active = len(self._handles) == len(self._names) and not blocked
         return LockStatus(
@@ -168,3 +185,32 @@ class SessionLock:
 
     def __exit__(self, exc_type, exc, tb) -> None:
         self.release()
+
+
+def try_acquire_app_instance(
+    name: str = r"Local\RobloxSessionLauncher_UI",
+) -> tuple[int | None, bool]:
+    """Acquire a UI single-instance mutex on Windows.
+
+    Returns (handle, acquired). On non-Windows OSes returns (None, True).
+    """
+    if sys.platform != "win32":
+        return None, True
+    api = _Kernel32MutexAPI()
+    handle, last_error = api.create_mutex(name, False)
+    if handle is None:
+        return None, True
+    if last_error == ERROR_ALREADY_EXISTS:
+        api.close_handle(handle)
+        return None, False
+    return handle, True
+
+
+def release_handle(handle: int | None) -> None:
+    """Close a mutex handle returned by try_acquire_app_instance."""
+    if handle is None or sys.platform != "win32":
+        return
+    try:
+        _Kernel32MutexAPI().close_handle(handle)
+    except Exception:
+        pass
