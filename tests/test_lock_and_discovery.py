@@ -10,6 +10,7 @@ from roblox_session_launcher.discovery import (
     extract_app_id_from_manifest,
     find_chrome_exe,
     find_desktop_roblox_exe,
+    package_family_from_full_name,
     parse_appx_json,
 )
 from roblox_session_launcher.errors import InvalidPathError, PlatformError
@@ -154,3 +155,28 @@ def test_find_chrome_exe(tmp_path: Path) -> None:
     assert find_chrome_exe(custom_path=str(real)) == str(real)
     with pytest.raises(InvalidPathError):
         find_chrome_exe(custom_path=str(missing))
+
+
+def test_lock_acquire_rolls_back_partial_handle() -> None:
+    api = FakeMutexAPI(
+        {
+            "ROBLOX_singletonEvent": (500, 0),
+            "ROBLOX_singletonMutex": (None, ERROR_ACCESS_DENIED),
+        }
+    )
+    lock = SessionLock(api=api, register_atexit=False)
+    status = lock.acquire()
+
+    assert status.active is False
+    assert status.held_names == []
+    assert api.released == [500]
+    assert api.closed == [500]
+    assert lock.status().active is False
+
+
+def test_package_family_from_full_name() -> None:
+    full = "ROBLOXCORPORATION.ROBLOX_2.650.0.0_x64__55nm5eh3cm0pr"
+    assert package_family_from_full_name(full) == "ROBLOXCORPORATION.ROBLOX_55nm5eh3cm0pr"
+    assert package_family_from_full_name("too_short") is None
+    assert package_family_from_full_name("") is None
+

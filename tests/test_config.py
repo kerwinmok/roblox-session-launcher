@@ -68,3 +68,37 @@ def test_profile_dir_default_and_custom(tmp_path: Path) -> None:
         profile_dir=str(custom),
     )
     assert store.profile_dir_for(slot_custom) == custom
+
+
+def test_load_uses_stat_cache_and_returns_copies(tmp_path: Path, monkeypatch) -> None:
+    cfg = tmp_path / "slots.json"
+    store = SlotStore(config_path=cfg)
+    store.load()
+
+    reads = 0
+    real_read_text = Path.read_text
+
+    def counting_read_text(self: Path, *args, **kwargs) -> str:
+        nonlocal reads
+        if self == cfg:
+            reads += 1
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", counting_read_text)
+
+    first = store.load()
+    assert reads == 0  # populated by save() when defaults were created
+    first[0].name = "MUTATED"
+    second = store.load()
+    assert reads == 0
+    assert second[0].name == "Microsoft Store Roblox"
+
+    # External rewrite with changed size invalidates the cache.
+    cfg.write_text(
+        '{"version": 1, "slots": [{"id": "slot-z", "name": "External Slot", "kind": "desktop"}]}',
+        encoding="utf-8",
+    )
+    reloaded = store.load()
+    assert reads == 1
+    assert [s.id for s in reloaded] == ["slot-z"]
+

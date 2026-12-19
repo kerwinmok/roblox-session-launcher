@@ -109,6 +109,7 @@ def test_cli_start_stop_slot_management_and_doctor(tmp_path: Path, capsys) -> No
 
 def test_process_classifier_and_gui_helpers() -> None:
     assert is_roblox_process("RobloxPlayerBeta.exe", r"C:\Roblox\RobloxPlayerBeta.exe") is True
+    assert is_roblox_process("RobloxPlayerLauncher.exe", r"C:\Roblox\RobloxPlayerLauncher.exe") is False
     assert is_roblox_process("Windows10Universal.exe", r"C:\WindowsApps\ROBLOX\app.exe") is True
     assert is_roblox_process("Windows10Universal.exe", "") is True
     assert is_roblox_process("Windows10Universal.exe", r"C:\WindowsApps\Other\app.exe") is False
@@ -124,3 +125,50 @@ def test_process_classifier_and_gui_helpers() -> None:
     )
     assert "Running" in gui.format_slot_summary(state)
     assert "777" in gui.format_slot_summary(state)
+
+
+def test_next_poll_interval_ms() -> None:
+    store_stopped = SessionState(
+        slot=SlotConfig(id="slot-a", name="Store", kind=SlotKind.STORE),
+        status=SlotStatus.STOPPED,
+    )
+    store_starting = SessionState(
+        slot=SlotConfig(id="slot-a", name="Store", kind=SlotKind.STORE),
+        status=SlotStatus.STARTING,
+    )
+    chrome_waiting = SessionState(
+        slot=SlotConfig(id="slot-b", name="Chrome", kind=SlotKind.CHROME),
+        status=SlotStatus.RUNNING,
+        browser_pid=202,
+        roblox_pid=None,
+    )
+    chrome_attached = SessionState(
+        slot=SlotConfig(id="slot-b", name="Chrome", kind=SlotKind.CHROME),
+        status=SlotStatus.RUNNING,
+        browser_pid=202,
+        roblox_pid=404,
+    )
+
+    assert gui.next_poll_interval_ms([store_stopped], lock_active=True) == 3000
+    assert gui.next_poll_interval_ms([store_stopped], lock_active=False) == 1500
+    assert gui.next_poll_interval_ms([store_starting], lock_active=True) == 1500
+    assert gui.next_poll_interval_ms([chrome_waiting], lock_active=True) == 1500
+    assert gui.next_poll_interval_ms([chrome_attached], lock_active=True) == 3000
+
+
+def test_cli_start_both_skips_already_running_slot(tmp_path: Path, monkeypatch, capsys) -> None:
+    mgr = _stub_manager(tmp_path)
+    mgr.start_slot("slot-a")
+    held = False
+
+    def fake_hold(_mgr: SessionManager) -> None:
+        nonlocal held
+        held = True
+
+    monkeypatch.setattr(cli, "_hold_loop", fake_hold)
+    assert cli.main(["start-both"], manager=mgr) == 0
+    out = capsys.readouterr().out
+    assert "slot-b" in out
+    assert "slot-a" not in out
+    assert held is True
+
