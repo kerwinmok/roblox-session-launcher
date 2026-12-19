@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "roblox-session-launcher"
+version = "0.1.0"
+description = "Local Windows launcher for running two official Roblox sessions side by side"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "psutil>=5.9",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+roblox-session-launcher = "roblox_session_launcher.gui:main"
+rsl = "roblox_session_launcher.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
