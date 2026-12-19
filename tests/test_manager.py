@@ -36,11 +36,13 @@ class FakeBackend:
         self.alive: dict[int, ProcessSnapshot] = {}
         self.stopped: list[int] = []
         self.chrome_profiles: list[Path | None] = []
+        self.scan_calls = 0
 
     def is_windows(self) -> bool:
         return True
 
     def list_roblox_processes(self) -> list[ProcessSnapshot]:
+        self.scan_calls += 1
         return [p for p in self.alive.values() if p.kind_hint in ("store", "desktop")]
 
     def is_pid_alive(self, pid: int) -> bool:
@@ -172,3 +174,76 @@ def test_missing_installs_raise_and_record_error(tmp_path: Path) -> None:
     with pytest.raises(AppNotInstalledError):
         mgr.start_slot("slot-b")
     assert mgr.get_session("slot-b").status == SlotStatus.ERROR
+
+
+def test_steady_state_refresh_skips_process_scans(tmp_path: Path) -> None:
+    mgr, backend = _make_manager(tmp_path)
+    backend.scan_calls = 0
+
+    # All slots stopped -> zero scans.
+    mgr.refresh()
+    mgr.refresh()
+    assert backend.scan_calls == 0
+
+    # Start both; Chrome slot awaits Roblox PID -> scans run until attached.
+    mgr.start_slot("slot-a")
+    mgr.start_slot("slot-b")
+    backend.scan_calls = 0
+    mgr.refresh()
+    assert backend.scan_calls == 1
+
+    # Once RobloxPlayerBeta.exe attaches to slot-b, steady-state refresh skips scanning.
+    backend.alive[4444] = ProcessSnapshot(pid=4444, name="RobloxPlayerBeta.exe", kind_hint="desktop")
+    mgr.refresh()
+    assert mgr.get_session("slot-b").roblox_pid == 4444
+
+    backend.scan_calls = 0
+    for _ in range(10):
+        mgr.refresh()
+    assert backend.scan_calls == 0
+
+
+def test_seen_pids_pruned_allows_pid_reuse(tmp_path: Path) -> None:
+    mgr, backend = _make_manager(tmp_path)
+    mgr.start_slot("slot-b")
+    backend.alive[4444] = ProcessSnapshot(pid=4444, name="RobloxPlayerBeta.exe", kind_hint="desktop")
+    mgr.refresh()
+    assert mgr.get_session("slot-b").roblox_pid == 4444
+
+    # Stop slot-b and remove old PID; relaunching Chrome and reusing PID 4444 must re-attach.
+    mgr.stop_slot("slot-b")
+    backend.alive.pop(4444, None)
+    mgr.start_slot("slot-b")
+    mgr.refresh()  # prunes dead PID 4444 from _seen_pids
+
+    backend.alive[4444] = ProcessSnapshot(pid=4444, name="RobloxPlayerBeta.exe", kind_hint="desktop")
+    mgr.refresh()
+    assert mgr.get_session("slot-b").roblox_pid == 4444
+
+
+def test_start_both_skips_running_slot(tmp_path: Path) -> None:
+    mgr, _ = _make_manager(tmp_path)
+    mgr.start_slot("slot-a")
+
+    started, errors = mgr.start_both()
+    assert errors == []
+    assert [s.slot.id for s in started] == ["slot-b"]
+    assert mgr.get_session("slot-a").status == SlotStatus.RUNNING
+    assert mgr.get_session("slot-b").status == SlotStatus.RUNNING
+
+
+def test_refresh_micro_benchmark_steady_state(tmp_path: Path) -> None:
+    import time
+
+    mgr, backend = _make_manager(tmp_path)
+    mgr.start_slot("slot-a")
+    mgr.start_slot("slot-b")
+    backend.alive[4444] = ProcessSnapshot(pid=4444, name="RobloxPlayerBeta.exe", kind_hint="desktop")
+    mgr.refresh()
+
+    start = time.perf_counter()
+    for _ in range(500):
+        mgr.refresh()
+    elapsed = time.perf_counter() - start
+    assert elapsed < 0.5
+

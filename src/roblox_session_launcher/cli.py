@@ -106,7 +106,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _cmd_status(manager: SessionManager, as_json: bool) -> int:
-    sessions = manager.refresh()
+    sessions = manager.refresh(force_scan=True)
     lock_status = manager.lock.status()
     unmanaged = manager.list_unmanaged_roblox()
 
@@ -158,7 +158,7 @@ def _hold_loop(manager: SessionManager) -> None:
     print("holding session lock — press Ctrl+C to exit (running games stay open)")
     try:
         while True:
-            time.sleep(1.5)
+            time.sleep(2.5)
             manager.refresh()
     except KeyboardInterrupt:
         print("\nreleasing session lock and exiting")
@@ -186,14 +186,21 @@ def _cmd_start_both(manager: SessionManager) -> int:
     if not lock_status.active:
         print(f"error: {lock_status.message}", file=sys.stderr)
         return 1
-    for slot_id in ("slot-a", "slot-b"):
-        state = manager.start_slot(slot_id)
+    started, errors = manager.start_both()
+    for state in started:
         print(
             f"started {state.slot.id} ({state.slot.kind.value}) [{state.status.value}] "
             f"roblox_pid={state.roblox_pid or '-'} browser_pid={state.browser_pid or '-'}"
         )
-    _hold_loop(manager)
-    return 0
+    for slot_id, exc in errors:
+        print(f"error starting {slot_id}: {exc.format_message()}", file=sys.stderr)
+    has_active = any(
+        s.status.value in ("starting", "running") for s in manager.refresh()
+    )
+    if has_active:
+        _hold_loop(manager)
+        return 0
+    return 1 if errors else 0
 
 
 def _cmd_stop(manager: SessionManager, slot_id: str | None, stop_all: bool) -> int:

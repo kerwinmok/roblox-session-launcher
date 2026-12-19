@@ -13,8 +13,9 @@ import psutil
 from .errors import LaunchError, PermissionDeniedError, PlatformError
 from .models import ProcessSnapshot
 
-DESKTOP_ROBLOX_EXES = frozenset({"robloxplayerbeta.exe", "robloxplayerlauncher.exe"})
+DESKTOP_ROBLOX_EXES = frozenset({"robloxplayerbeta.exe"})
 STORE_HOST_EXE = "windows10universal.exe"
+_CANDIDATE_EXE_NAMES = DESKTOP_ROBLOX_EXES | {STORE_HOST_EXE}
 
 
 class ProcessBackend(Protocol):
@@ -54,7 +55,11 @@ def is_roblox_process(name: str, exe: str) -> bool:
 def classify_kind_hint(name: str, exe: str) -> str | None:
     lower_name = (name or "").lower()
     lower_exe = (exe or "").lower()
-    if lower_name == STORE_HOST_EXE or "windowsapps\\roblox" in lower_exe:
+    if (
+        lower_name == STORE_HOST_EXE
+        or "windowsapps\\roblox" in lower_exe
+        or "robloxcorporation.roblox" in lower_exe
+    ):
         return "store"
     if lower_name in DESKTOP_ROBLOX_EXES:
         return "desktop"
@@ -64,7 +69,7 @@ def classify_kind_hint(name: str, exe: str) -> str | None:
 class WindowsProcessBackend:
     """Windows 10/11 process backend using psutil and subprocess."""
 
-    def __init__(self, store_poll_timeout: float = 4.0, poll_interval: float = 0.25) -> None:
+    def __init__(self, store_poll_timeout: float = 0.0, poll_interval: float = 0.25) -> None:
         self._store_poll_timeout = store_poll_timeout
         self._poll_interval = poll_interval
 
@@ -80,19 +85,30 @@ class WindowsProcessBackend:
 
     def list_roblox_processes(self) -> list[ProcessSnapshot]:
         snapshots: list[ProcessSnapshot] = []
-        for proc in psutil.process_iter(["pid", "name", "exe", "create_time"]):
+        # Only fetch pid + name across all processes; query exe/create_time only for matches.
+        for proc in psutil.process_iter(["pid", "name"]):
             try:
-                info = proc.info
-                name = info.get("name") or ""
-                exe = info.get("exe") or ""
+                name = proc.info.get("name") or ""
+                if name.lower() not in _CANDIDATE_EXE_NAMES:
+                    continue
+                exe = ""
+                try:
+                    exe = proc.exe() or ""
+                except (psutil.AccessDenied, psutil.NoSuchProcess, psutil.ZombieProcess):
+                    exe = ""
                 if not is_roblox_process(name, exe):
                     continue
+                started_at = 0.0
+                try:
+                    started_at = float(proc.create_time() or 0.0)
+                except (psutil.AccessDenied, psutil.NoSuchProcess, psutil.ZombieProcess):
+                    started_at = 0.0
                 snapshots.append(
                     ProcessSnapshot(
-                        pid=int(info["pid"]),
+                        pid=int(proc.info["pid"]),
                         name=name,
                         exe=exe,
-                        started_at=float(info.get("create_time") or 0.0),
+                        started_at=started_at,
                         kind_hint=classify_kind_hint(name, exe),
                     )
                 )
@@ -124,38 +140,66 @@ class WindowsProcessBackend:
             ) from exc
 
         try:
-            proc.terminate()
+            children = proc.children(recursive=True)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            children = []
+
+        targets = [*children, proc]
+        for target in targets:
             try:
-                proc.wait(timeout=timeout)
-            except psutil.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=timeout)
-            return True
-        except psutil.NoSuchProcess:
-            return True
-        except psutil.AccessDenied as exc:
-            raise PermissionDeniedError(
-                f"permission denied stopping pid {pid}",
-                hint="close the window manually or run the launcher with elevated permissions",
-            ) from exc
+                target.terminate()
+            except psutil.NoSuchProcess:
+                continue
+            except psutil.AccessDenied as exc:
+                if target is proc:
+                    raise PermissionDeniedError(
+                        f"permission denied stopping pid {pid}",
+                        hint="close the window manually or run the launcher with elevated permissions",
+                    ) from exc
+
+        _, alive = psutil.wait_procs(targets, timeout=timeout)
+        for survivor in alive:
+            try:
+                survivor.kill()
+            except psutil.NoSuchProcess:
+                continue
+            except psutil.AccessDenied as exc:
+                if survivor is proc:
+                    raise PermissionDeniedError(
+                        f"permission denied stopping pid {pid}",
+                        hint="close the window manually or run the launcher with elevated permissions",
+                    ) from exc
+        if alive:
+            psutil.wait_procs(alive, timeout=1.0)
+        return True
 
     def start_store(self, aumid: str) -> list[int]:
         self._require_windows()
-        existing = {
-            proc.pid
-            for proc in self.list_roblox_processes()
-            if proc.kind_hint == "store"
-        }
+        existing = set()
+        if self._store_poll_timeout > 0:
+            existing = {
+                proc.pid
+                for proc in self.list_roblox_processes()
+                if proc.kind_hint == "store"
+            }
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         try:
             subprocess.Popen(
                 ["explorer.exe", f"shell:AppsFolder\\{aumid}"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
                 close_fds=True,
+                creationflags=creationflags,
             )
         except OSError as exc:
             raise LaunchError(
                 f"could not launch microsoft store roblox ({aumid}): {exc}",
                 hint="make sure roblox is installed from the microsoft store",
             ) from exc
+
+        if self._store_poll_timeout <= 0:
+            return []
 
         deadline = time.monotonic() + self._store_poll_timeout
         while time.monotonic() < deadline:
@@ -187,7 +231,7 @@ class WindowsProcessBackend:
         args = [chrome_exe]
         if profile_dir is not None:
             args.append(f"--user-data-dir={profile_dir}")
-        args.extend(["--no-first-run", "--new-window", url])
+        args.extend(["--no-first-run", "--disable-background-mode", "--new-window", url])
 
         creationflags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
             subprocess, "CREATE_NEW_PROCESS_GROUP", 0
@@ -195,6 +239,9 @@ class WindowsProcessBackend:
         try:
             proc = subprocess.Popen(
                 args,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
                 close_fds=True,
                 creationflags=creationflags,
             )
@@ -214,6 +261,9 @@ class WindowsProcessBackend:
             proc = subprocess.Popen(
                 [roblox_exe, "--app"],
                 cwd=str(Path(roblox_exe).parent),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
                 close_fds=True,
                 creationflags=creationflags,
             )

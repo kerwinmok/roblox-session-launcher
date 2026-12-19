@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import ctypes
+import sys
+import threading
 import tkinter as tk
 from tkinter import messagebox, ttk
 
 from .errors import LauncherError
 from .manager import SessionManager
 from .models import DEFAULT_ROBLOX_URL, SessionState, SlotConfig, SlotKind, SlotStatus
+from .session_lock import release_handle, try_acquire_app_instance
 
 BG = "#0f172a"
 CARD = "#1e293b"
@@ -51,6 +55,36 @@ def format_slot_summary(state: SessionState) -> str:
     if state.status == SlotStatus.ERROR:
         return f"Error: {state.last_error or 'launch failed'}"
     return "Stopped"
+
+
+def next_poll_interval_ms(sessions: list[SessionState], lock_active: bool) -> int:
+    """Poll faster while waiting on lock/startup, slower in steady state."""
+    if not lock_active:
+        return 1500
+    for state in sessions:
+        if state.status == SlotStatus.STARTING:
+            return 1500
+        if (
+            state.slot.kind == SlotKind.CHROME
+            and state.status == SlotStatus.RUNNING
+            and state.roblox_pid is None
+        ):
+            return 1500
+    return 3000
+
+
+def _enable_dpi_awareness() -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        return
+    except Exception:
+        pass
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
 
 
 class AddSlotDialog(tk.Toplevel):
@@ -150,7 +184,12 @@ class SessionLauncherApp:
         self.root = root
         self.manager = manager or SessionManager()
         self._after_id: str | None = None
+        self._closing = False
+        self._busy: set[str] = set()
         self._card_widgets: dict[str, dict[str, tk.Widget]] = {}
+        self._last_card_render: dict[str, tuple[str, str, bool]] = {}
+        self._last_lock_view: tuple[str, str, bool] | None = None
+        self._last_sessions: list[SessionState] = []
 
         self.root.title("Roblox Session Launcher")
         self.root.geometry("640x460")
@@ -237,8 +276,32 @@ class SessionLauncherApp:
             padx=10,
         ).pack(side="right")
 
-        self.slots_container = tk.Frame(self.root, bg=BG, padx=18, pady=6)
-        self.slots_container.pack(fill="both", expand=True)
+        self.slots_wrapper = tk.Frame(self.root, bg=BG, padx=18, pady=6)
+        self.slots_wrapper.pack(fill="both", expand=True)
+
+        self._canvas = tk.Canvas(self.slots_wrapper, bg=BG, highlightthickness=0, bd=0)
+        self._scrollbar = ttk.Scrollbar(
+            self.slots_wrapper,
+            orient="vertical",
+            command=self._canvas.yview,
+        )
+        self.slots_container = tk.Frame(self._canvas, bg=BG)
+        self._canvas_window = self._canvas.create_window(
+            (0, 0),
+            window=self.slots_container,
+            anchor="nw",
+        )
+        self._canvas.configure(yscrollcommand=self._scrollbar.set)
+        self._canvas.pack(side="left", fill="both", expand=True)
+        self.slots_container.bind(
+            "<Configure>",
+            lambda _e: self._sync_scrollregion(),
+        )
+        self._canvas.bind(
+            "<Configure>",
+            lambda e: self._canvas.itemconfigure(self._canvas_window, width=e.width),
+        )
+        self._canvas.bind_all("<MouseWheel>", self._on_mousewheel)
 
         bottom = tk.Frame(self.root, bg=BG, padx=18, pady=10)
         bottom.pack(fill="x")
@@ -260,8 +323,51 @@ class SessionLauncherApp:
             font=("Segoe UI", 9),
         ).pack(fill="x", side="bottom")
 
+    def _sync_scrollregion(self) -> None:
+        bbox = self._canvas.bbox("all")
+        if bbox is not None:
+            self._canvas.configure(scrollregion=bbox)
+            needed = (bbox[3] - bbox[1]) > max(1, self._canvas.winfo_height())
+            if needed and not self._scrollbar.winfo_ismapped():
+                self._scrollbar.pack(side="right", fill="y")
+            elif not needed and self._scrollbar.winfo_ismapped():
+                self._scrollbar.pack_forget()
+
+    def _on_mousewheel(self, event: tk.Event) -> None:
+        if self._scrollbar.winfo_ismapped() and event.delta:
+            self._canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
     def _set_status(self, message: str) -> None:
-        self.status_var.set(message)
+        if self.status_var.get() != message:
+            self.status_var.set(message)
+
+    def _run_async(self, key: str, work, on_done) -> None:
+        if key in self._busy or self._closing:
+            return
+        self._busy.add(key)
+
+        def _runner() -> None:
+            result = None
+            err: LauncherError | None = None
+            try:
+                result = work()
+            except LauncherError as exc:
+                err = exc
+            finally:
+                if not self._closing:
+                    try:
+                        self.root.after(0, lambda: self._finish_async(key, result, err, on_done))
+                    except tk.TclError:
+                        self._busy.discard(key)
+
+        threading.Thread(target=_runner, daemon=True).start()
+
+    def _finish_async(self, key: str, result, err: LauncherError | None, on_done) -> None:
+        self._busy.discard(key)
+        if self._closing:
+            return
+        on_done(result, err)
+        self.refresh_ui()
 
     def _acquire_initial_lock(self) -> None:
         if not self.manager.backend.is_windows():
@@ -275,26 +381,36 @@ class SessionLauncherApp:
 
     def _update_lock_banner(self) -> None:
         if not self.manager.backend.is_windows():
-            self.lock_badge.configure(text="Non-Windows Preview", bg="#64748b", fg=FG)
-            self.alert_frame.pack_forget()
-            return
-        status = self.manager.lock.status()
-        if status.active:
-            self.lock_badge.configure(text="Session Lock: Ready", bg=GREEN, fg=BG)
-            self.alert_frame.pack_forget()
-        else:
-            retry = self.manager.ensure_lock()
-            if retry.active:
-                self.lock_badge.configure(text="Session Lock: Ready", bg=GREEN, fg=BG)
+            view = ("Non-Windows Preview", "#64748b", False)
+            if self._last_lock_view != view:
+                self.lock_badge.configure(text=view[0], bg=view[1], fg=FG)
                 self.alert_frame.pack_forget()
-            else:
-                self.lock_badge.configure(text="Existing Roblox Open", bg=AMBER, fg=BG)
-                self.alert_frame.pack(fill="x", padx=18, pady=(0, 6), before=self.slots_container)
+                self._last_lock_view = view
+            return
+
+        active = self.manager.lock.status().active
+        if not active:
+            active = self.manager.ensure_lock().active
+
+        if active:
+            view = ("Session Lock: Ready", GREEN, False)
+        else:
+            view = ("Existing Roblox Open", AMBER, True)
+
+        if self._last_lock_view == view:
+            return
+        self.lock_badge.configure(text=view[0], bg=view[1], fg=BG)
+        if view[2]:
+            self.alert_frame.pack(fill="x", padx=18, pady=(0, 6), before=self.slots_wrapper)
+        else:
+            self.alert_frame.pack_forget()
+        self._last_lock_view = view
 
     def _rebuild_cards(self, sessions: list[SessionState]) -> None:
         for child in self.slots_container.winfo_children():
             child.destroy()
         self._card_widgets.clear()
+        self._last_card_render.clear()
 
         for state in sessions:
             slot = state.slot
@@ -364,6 +480,9 @@ class SessionLauncherApp:
                 "stop": stop_btn,
             }
 
+        self.slots_container.update_idletasks()
+        self._sync_scrollregion()
+
     def _status_color(self, status: SlotStatus) -> str:
         if status == SlotStatus.RUNNING:
             return GREEN
@@ -374,12 +493,15 @@ class SessionLauncherApp:
         return MUTED
 
     def refresh_ui(self) -> None:
+        if self._closing:
+            return
         try:
             sessions = self.manager.refresh()
         except LauncherError as exc:
             self._set_status(exc.message)
             return
 
+        self._last_sessions = sessions
         current_ids = [s.slot.id for s in sessions]
         if current_ids != list(self._card_widgets.keys()):
             self._rebuild_cards(sessions)
@@ -388,78 +510,170 @@ class SessionLauncherApp:
             widgets = self._card_widgets.get(state.slot.id)
             if not widgets:
                 continue
+            summary = format_slot_summary(state)
+            color = self._status_color(state.status)
+            running = state.status in (SlotStatus.STARTING, SlotStatus.RUNNING)
+            render_key = (summary, color, running)
+            if self._last_card_render.get(state.slot.id) == render_key:
+                continue
+
             status_lbl: tk.Label = widgets["status"]  # type: ignore[assignment]
             start_btn: tk.Button = widgets["start"]  # type: ignore[assignment]
             stop_btn: tk.Button = widgets["stop"]  # type: ignore[assignment]
-
-            running = state.status in (SlotStatus.STARTING, SlotStatus.RUNNING)
-            status_lbl.configure(
-                text=format_slot_summary(state),
-                fg=self._status_color(state.status),
-            )
+            status_lbl.configure(text=summary, fg=color)
             start_btn.configure(state="disabled" if running else "normal")
             stop_btn.configure(state="normal" if running else "disabled")
+            self._last_card_render[state.slot.id] = render_key
 
         self._update_lock_banner()
 
     def _schedule_poll(self) -> None:
-        self._after_id = self.root.after(1500, self._poll)
+        if self._closing:
+            return
+        lock_active = (
+            True if not self.manager.backend.is_windows() else self.manager.lock.status().active
+        )
+        interval = next_poll_interval_ms(self._last_sessions, lock_active)
+        self._after_id = self.root.after(interval, self._poll)
 
     def _poll(self) -> None:
-        self.refresh_ui()
+        self._after_id = None
+        if self._closing:
+            return
+        if not (self._busy - {"doctor"}):
+            self.refresh_ui()
         self._schedule_poll()
 
     def on_start_slot(self, slot_id: str) -> None:
-        try:
-            state = self.manager.start_slot(slot_id)
-            self._set_status(f"Started {slot_id} ({format_slot_summary(state)}).")
-        except LauncherError as exc:
-            self._set_status(exc.message)
-            messagebox.showerror("Could Not Start Session", exc.format_message(), parent=self.root)
-        finally:
-            self.refresh_ui()
+        if slot_id in self._busy:
+            return
+        # Always acquire Win32 mutex handles on the main UI thread before spawning work.
+        if self.manager.backend.is_windows():
+            lock = self.manager.ensure_lock()
+            if not lock.active:
+                self._set_status(lock.message or "Could not acquire session lock.")
+                messagebox.showerror(
+                    "Session Lock Blocked",
+                    f"{lock.message}\nHint: close existing Roblox windows or click Close Existing & Retry.",
+                    parent=self.root,
+                )
+                self.refresh_ui()
+                return
+
+        self._set_status(f"Starting {slot_id}...")
+
+        def _done(state: SessionState | None, err: LauncherError | None) -> None:
+            if err is not None:
+                self._set_status(err.message)
+                messagebox.showerror("Could Not Start Session", err.format_message(), parent=self.root)
+            elif state is not None:
+                self._set_status(f"Started {slot_id} ({format_slot_summary(state)}).")
+
+        self._run_async(slot_id, lambda: self.manager.start_slot(slot_id), _done)
 
     def on_stop_slot(self, slot_id: str) -> None:
-        try:
-            self.manager.stop_slot(slot_id)
-            self._set_status(f"Stopped {slot_id}.")
-        except LauncherError as exc:
-            self._set_status(exc.message)
-            messagebox.showerror("Could Not Stop Session", exc.format_message(), parent=self.root)
-        finally:
-            self.refresh_ui()
+        if slot_id in self._busy:
+            return
+        self._set_status(f"Stopping {slot_id}...")
+
+        def _done(_res, err: LauncherError | None) -> None:
+            if err is not None:
+                self._set_status(err.message)
+                messagebox.showerror("Could Not Stop Session", err.format_message(), parent=self.root)
+            else:
+                self._set_status(f"Stopped {slot_id}.")
+
+        self._run_async(slot_id, lambda: self.manager.stop_slot(slot_id), _done)
 
     def on_start_both(self) -> None:
-        for slot_id in ("slot-a", "slot-b"):
-            self.on_start_slot(slot_id)
+        if "start-both" in self._busy:
+            return
+        if self.manager.backend.is_windows():
+            lock = self.manager.ensure_lock()
+            if not lock.active:
+                self._set_status(lock.message or "Could not acquire session lock.")
+                messagebox.showerror(
+                    "Session Lock Blocked",
+                    f"{lock.message}\nHint: close existing Roblox windows or click Close Existing & Retry.",
+                    parent=self.root,
+                )
+                self.refresh_ui()
+                return
+
+        self._set_status("Starting Slot A and Slot B...")
+
+        def _done(result, err: LauncherError | None) -> None:
+            if err is not None:
+                self._set_status(err.message)
+                messagebox.showerror("Could Not Start Sessions", err.format_message(), parent=self.root)
+                return
+            started, errors = result
+            if errors:
+                details = "\n".join(f"{sid}: {exc.format_message()}" for sid, exc in errors)
+                self._set_status(f"Started {len(started)} slot(s); {len(errors)} failed.")
+                messagebox.showerror("Could Not Start Some Sessions", details, parent=self.root)
+            elif started:
+                self._set_status(f"Started {len(started)} slot(s).")
+            else:
+                self._set_status("Both slots are already running.")
+
+        self._run_async("start-both", lambda: self.manager.start_both(), _done)
 
     def on_stop_all(self) -> None:
-        try:
-            stopped = self.manager.stop_all()
-            self._set_status(
-                f"Stopped {len(stopped)} session(s)." if stopped else "No running sessions."
-            )
-        except LauncherError as exc:
-            self._set_status(exc.message)
-            messagebox.showerror("Stop Failed", exc.format_message(), parent=self.root)
-        finally:
-            self.refresh_ui()
+        if "stop-all" in self._busy:
+            return
+        self._set_status("Stopping all sessions...")
+
+        def _done(stopped, err: LauncherError | None) -> None:
+            if err is not None:
+                self._set_status(err.message)
+                messagebox.showerror("Stop Failed", err.format_message(), parent=self.root)
+            else:
+                self._set_status(
+                    f"Stopped {len(stopped)} session(s)." if stopped else "No running sessions."
+                )
+
+        self._run_async("stop-all", lambda: self.manager.stop_all(), _done)
 
     def on_close_existing(self) -> None:
+        if "close-existing" in self._busy:
+            return
         if not messagebox.askyesno(
             "Close Existing Roblox",
             "Close already-open Roblox windows so the launcher can acquire the session lock?",
             parent=self.root,
         ):
             return
-        try:
-            count = self.manager.close_external_roblox()
-            self._set_status(f"Closed {count} existing Roblox window(s).")
-        except LauncherError as exc:
-            self._set_status(exc.message)
-            messagebox.showerror("Could Not Close Roblox", exc.format_message(), parent=self.root)
-        finally:
-            self.refresh_ui()
+        managed = {
+            pid
+            for state in self.manager.refresh()
+            for pid in (*state.tracked_pids, *([state.roblox_pid] if state.roblox_pid else []))
+        }
+        self._set_status("Closing existing Roblox windows...")
+
+        def _close_unmanaged() -> int:
+            targets = [
+                proc.pid
+                for proc in self.manager.backend.list_roblox_processes()
+                if proc.pid not in managed
+            ]
+            for pid in targets:
+                self.manager.backend.stop_pid(pid)
+            return len(targets)
+
+        def _done(count: int | None, err: LauncherError | None) -> None:
+            if err is not None:
+                self._set_status(err.message)
+                messagebox.showerror("Could Not Close Roblox", err.format_message(), parent=self.root)
+                return
+            # Re-acquire the Win32 mutex on the main UI thread after closing existing clients.
+            lock = self.manager.ensure_lock()
+            if lock.active:
+                self._set_status(f"Closed {count or 0} window(s). Session lock is ready.")
+            else:
+                self._set_status(lock.message or f"Closed {count or 0} window(s).")
+
+        self._run_async("close-existing", _close_unmanaged, _done)
 
     def on_add_slot(self) -> None:
         def _create(slot: SlotConfig) -> None:
@@ -482,39 +696,72 @@ class SessionLauncherApp:
             self.refresh_ui()
 
     def on_check_setup(self) -> None:
-        report, lock_status = self.manager.check_setup()
-        lines = [
-            f"Microsoft Store Roblox: {'OK' if report.store_found else 'Missing'}"
-            + (f"\n  {report.store_aumid}" if report.store_aumid else ""),
-            f"Desktop Roblox Player: {'OK' if report.desktop_found else 'Missing'}"
-            + (f"\n  {report.desktop_exe}" if report.desktop_exe else ""),
-            f"Google Chrome: {'OK' if report.chrome_found else 'Missing'}"
-            + (f"\n  {report.chrome_exe}" if report.chrome_exe else ""),
-            f"Session Lock: {'Active' if lock_status.active else 'Inactive'}"
-            + (f"\n  {lock_status.message}" if lock_status.message else ""),
-        ]
-        if report.warnings:
-            lines.append("\nNotes:")
-            for warning in report.warnings:
-                lines.append(f"- {warning}")
-        messagebox.showinfo("Setup Check", "\n".join(lines), parent=self.root)
+        if "doctor" in self._busy:
+            return
+        self._set_status("Checking installed apps...")
+
+        def _done(result, err: LauncherError | None) -> None:
+            if err is not None:
+                self._set_status(err.message)
+                messagebox.showerror("Setup Check Failed", err.format_message(), parent=self.root)
+                return
+            report, lock_status = result
+            self._set_status("Setup check complete.")
+            lines = [
+                f"Microsoft Store Roblox: {'OK' if report.store_found else 'Missing'}"
+                + (f"\n  {report.store_aumid}" if report.store_aumid else ""),
+                f"Desktop Roblox Player: {'OK' if report.desktop_found else 'Missing'}"
+                + (f"\n  {report.desktop_exe}" if report.desktop_exe else ""),
+                f"Google Chrome: {'OK' if report.chrome_found else 'Missing'}"
+                + (f"\n  {report.chrome_exe}" if report.chrome_exe else ""),
+                f"Session Lock: {'Active' if lock_status.active else 'Inactive'}"
+                + (f"\n  {lock_status.message}" if lock_status.message else ""),
+            ]
+            if report.warnings:
+                lines.append("\nNotes:")
+                for warning in report.warnings:
+                    lines.append(f"- {warning}")
+            messagebox.showinfo("Setup Check", "\n".join(lines), parent=self.root)
+
+        self._run_async("doctor", lambda: self.manager.check_setup(), _done)
 
     def on_exit(self) -> None:
+        self._closing = True
         if self._after_id is not None:
             try:
                 self.root.after_cancel(self._after_id)
             except tk.TclError:
                 pass
             self._after_id = None
+        try:
+            self._canvas.unbind_all("<MouseWheel>")
+        except tk.TclError:
+            pass
         self.manager.shutdown()
         self.root.destroy()
 
 
 def main(manager: SessionManager | None = None) -> int:
-    root = tk.Tk()
-    SessionLauncherApp(root, manager=manager)
-    root.mainloop()
-    return 0
+    _enable_dpi_awareness()
+    app_handle, acquired = try_acquire_app_instance()
+    if not acquired:
+        tmp = tk.Tk()
+        tmp.withdraw()
+        messagebox.showinfo(
+            "Already Running",
+            "Roblox Session Launcher is already open.",
+            parent=tmp,
+        )
+        tmp.destroy()
+        return 0
+
+    try:
+        root = tk.Tk()
+        SessionLauncherApp(root, manager=manager)
+        root.mainloop()
+        return 0
+    finally:
+        release_handle(app_handle)
 
 
 if __name__ == "__main__":
