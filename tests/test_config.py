@@ -1,0 +1,70 @@
+"""Unit tests for SlotStore config loading, validation, and saving."""
+
+from pathlib import Path
+
+import pytest
+
+from roblox_session_launcher.config import SlotStore
+from roblox_session_launcher.errors import ConfigError, SlotExistsError, SlotNotFoundError
+from roblox_session_launcher.models import SlotConfig, SlotKind
+
+
+def test_creates_default_store_and_chrome_slots(tmp_path: Path) -> None:
+    store = SlotStore(config_path=tmp_path / "slots.json")
+    slots = store.load()
+
+    assert [s.id for s in slots] == ["slot-a", "slot-b"]
+    assert slots[0].kind == SlotKind.STORE
+    assert slots[1].kind == SlotKind.CHROME
+    assert slots[1].isolate_profile is True
+    assert store.config_path.is_file()
+
+
+def test_add_get_remove_and_duplicate_checks(tmp_path: Path) -> None:
+    store = SlotStore(config_path=tmp_path / "slots.json")
+    store.load()
+
+    extra = SlotConfig(id="slot-c", name="Extra Desktop", kind=SlotKind.DESKTOP)
+    store.add(extra)
+    assert store.get("slot-c").kind == SlotKind.DESKTOP
+
+    with pytest.raises(SlotExistsError):
+        store.add(extra)
+
+    store.remove("slot-c")
+    with pytest.raises(SlotNotFoundError):
+        store.get("slot-c")
+    with pytest.raises(SlotNotFoundError):
+        store.remove("slot-c")
+
+
+def test_invalid_json_and_duplicate_ids_raise_config_error(tmp_path: Path) -> None:
+    cfg = tmp_path / "slots.json"
+    cfg.write_text("{bad json", encoding="utf-8")
+    with pytest.raises(ConfigError):
+        SlotStore(config_path=cfg).load()
+
+    cfg.write_text(
+        '{"slots": ['
+        '{"id": "slot-a", "name": "One", "kind": "store"},'
+        '{"id": "slot-a", "name": "Two", "kind": "desktop"}'
+        "]}",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError):
+        SlotStore(config_path=cfg).load()
+
+
+def test_profile_dir_default_and_custom(tmp_path: Path) -> None:
+    store = SlotStore(config_path=tmp_path / "slots.json", data_dir=tmp_path / "data")
+    slot = SlotConfig(id="slot-b", name="Chrome", kind=SlotKind.CHROME)
+    assert store.profile_dir_for(slot) == tmp_path / "data" / "profiles" / "slot-b"
+
+    custom = tmp_path / "my-chrome"
+    slot_custom = SlotConfig(
+        id="slot-c",
+        name="Chrome 2",
+        kind=SlotKind.CHROME,
+        profile_dir=str(custom),
+    )
+    assert store.profile_dir_for(slot_custom) == custom
